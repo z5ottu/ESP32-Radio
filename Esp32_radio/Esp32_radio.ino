@@ -1,3 +1,4 @@
+// Dodo kedvence: best UK 1940 radio https://www.1940sukradio.co.uk
 //***************************************************************************************************
 //*  ESP32_Radio -- Webradio receiver for ESP32, VS1053 MP3 module and optional display.            *
 //*                 By Ed Smallenburg.                                                              *
@@ -2036,12 +2037,12 @@ void IRAM_ATTR isr_enc_turn()
   locrotcount += enc_states[inx] ;                              // Get delta: 0, +1 or -1
   if ( locrotcount == 4 )
   {
-    rotationcount++ ;                                           // Divide by 4
+    rotationcount-- ;                                           // Divide by 4
     locrotcount = 0 ;
   }
   else if ( locrotcount == -4 )
   {
-    rotationcount-- ;                                           // Divide by 4
+    rotationcount++ ;                                           // Divide by 4
     locrotcount = 0 ;
   }
   old_state = act_state ;                                       // Remember current status
@@ -4241,12 +4242,14 @@ void handleSaveReq()
     return ;
   }
   savetime = millis() ;                                   // Set time of last save
+  /*
   nvssetstr ( "preset", String ( currentpreset )  ) ;     // Save current preset
   nvssetstr ( "volume", String ( ini_block.reqvol ) );    // Save current volue
   nvssetstr ( "toneha", String ( ini_block.rtone[0] ) ) ; // Save current toneha
   nvssetstr ( "tonehf", String ( ini_block.rtone[1] ) ) ; // Save current tonehf
   nvssetstr ( "tonela", String ( ini_block.rtone[2] ) ) ; // Save current tonela
   nvssetstr ( "tonelf", String ( ini_block.rtone[3] ) ) ; // Save current tonelf
+  */
 }
 
 

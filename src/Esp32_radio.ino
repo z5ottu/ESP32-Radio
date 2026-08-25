@@ -172,6 +172,7 @@
 #include <nvs_flash.h>
 #include <PubSubClient.h>
 #include <WiFiMulti.h>
+#include <WiFiClientSecure.h>
 #include <ESPmDNS.h>
 #include <time.h>
 #include <stdio.h>
@@ -200,10 +201,18 @@
 // Note that the password of an AP must be at least as long as 8 characters.
 // Also used for other naming.
 #define NAME "ESP32Radio"
+
+
 // Max number of presets in preferences
-#define MAXPRESETS 200
-// Maximum number of MQTT reconnects before give-up
-#define MAXMQTTCONNECTS 10
+#define MAXPRESETS 20
+// Set to 0 to disable MQTT completely (e.g. to test if MQTT/TLS causes audio glitches)
+#define MQTT_ENABLE 1
+// Number of MQTT connect attempts before taking a long pause
+#define MAXMQTTCONNECTS 5
+// Normal delay between MQTT connect attempts (msec)
+#define MQTT_RETRY_INTERVAL 5000
+// Delay after MAXMQTTCONNECTS failed attempts in a row (msec)
+#define MQTT_RETRY_LONGWAIT 180000
 // Adjust size of buffer to the longest expected string for nvsgetstr
 #define NVSBUFSIZE 150
 // Position (column) of time in topline relative to end
@@ -364,7 +373,7 @@ ini_struct        ini_block ;                            // Holds configurable d
 WiFiServer        cmdserver ( 80 ) ;                     // Instance of embedded webserver, port 80
 WiFiClient        mp3client ;                            // An instance of the mp3 client, also used for OTA
 WiFiClient        cmdclient ;                            // An instance of the client for commands
-WiFiClient        wmqttclient ;                          // An instance for mqtt
+WiFiClientSecure  wmqttclient ;                          // An instance for mqtt (TLS, e.g. port 8883)
 PubSubClient      mqttclient ( wmqttclient ) ;           // Client for MQTT subscriber
 HardwareSerial*   nxtserial = NULL ;                     // Serial port for NEXTION (if defined)
 TaskHandle_t      maintask ;                             // Taskhandle for main task
@@ -696,10 +705,19 @@ class VS1053CLASS
   protected:
     inline void await_data_request() const
     {
+      uint32_t spins = 0 ;                         // Spins since last yield
       while ( ( dreq_pin >= 0 ) &&
               ( !digitalRead ( dreq_pin ) ) )
       {
-        NOP() ;                                   // Very short delay
+        if ( ++spins > 10000 )                     // Waiting a while? Give other tasks (and IDLE) a chance
+        {
+          vTaskDelay ( 1 ) ;
+          spins = 0 ;
+        }
+        else
+        {
+          NOP() ;                                  // Very short delay
+        }
       }
     }
 
@@ -1445,7 +1463,7 @@ char* dbgprint ( const char* format, ... )
   va_end ( varArgs ) ;                                 // End of using parameters
   if ( DEBUG )                                         // DEBUG on?
   {
-    Serial.print ( "D: " ) ;                           // Yes, print prefix
+    Serial.printf ( "D: [%8lu] ", millis() ) ;         // Yes, print prefix with timestamp
     Serial.println ( sbuf ) ;                          // and the info
   }
   return sbuf ;                                        // Return stored string
@@ -1733,7 +1751,8 @@ void listNetworks()
   const char*      acceptable ;       // Netwerk is acceptable for connection
   int              i, j ;             // Loop control
 
-  dbgprint ( "Scan Networks" ) ;                         // Scan for nearby networks
+  networks = "" ;                     // Clear previous scan result
+  dbgprint ( "Scan Networks (wifit keresek)" ) ;                         // Scan for nearby networks
   numSsid = WiFi.scanNetworks() ;
   dbgprint ( "Scan completed" ) ;
   if ( numSsid <= 0 )
@@ -1967,12 +1986,12 @@ void IRAM_ATTR isr_enc_switch()
 
   // Read current state of SW pin
   newstate = ( digitalRead ( ini_block.enc_sw_pin ) == LOW ) ;
-  dbgprint ( "newstate sw: %d ", digitalRead ( ini_block.enc_sw_pin ) ) ;
   newtime = millis() ;
-  if ( newtime == oldtime )                                // Debounce
+  if ( ( newtime - oldtime ) < 50 )                        // Debounce: ignore bounces within 50 msec
   {
     return ;
   }
+  dbgprint ( "newstate sw: %d ", digitalRead ( ini_block.enc_sw_pin ) ) ;
   if ( newstate != sw_state )                              // State changed?
   {
     sw_state = newstate ;                                  // Yes, set current (new) state
@@ -2980,24 +2999,31 @@ String readprefs ( bool output )
 bool mqttreconnect()
 {
   static uint32_t retrytime = 0 ;                         // Limit reconnect interval
+  uint32_t        waittime ;                              // Delay before next attempt
   bool            res = false ;                           // Connect result
   char            clientid[20] ;                          // Client ID
   char            subtopic[60] ;                          // Topic to subscribe
 
-  if ( ( millis() - retrytime ) < 5000 )                  // Don't try to frequently
+  // Keep retrying forever, but after MAXMQTTCONNECTS attempts in a row, back off for a while
+  waittime = ( mqttcount >= MAXMQTTCONNECTS ) ? MQTT_RETRY_LONGWAIT : MQTT_RETRY_INTERVAL ;
+  if ( ( millis() - retrytime ) < waittime )              // Don't try to frequently
   {
     return res ;
   }
   retrytime = millis() ;                                  // Set time of last try
-  if ( mqttcount > MAXMQTTCONNECTS )                      // Tried too much?
+  if ( mqttcount >= MAXMQTTCONNECTS )                     // Long pause just finished?
   {
-    mqtt_on = false ;                                     // Yes, switch off forever
-    return res ;                                          // and quit
+    mqttcount = 0 ;                                       // Yes, start a fresh series of attempts
   }
   mqttcount++ ;                                           // Count the retries
   dbgprint ( "(Re)connecting number %d to MQTT %s",       // Show some debug info
              mqttcount,
              ini_block.mqttbroker.c_str() ) ;
+  wmqttclient.stop() ;                                    // Force a clean TLS/socket state before retry
+  if ( ini_block.mqttport == 8883 )                       // TLS port (MQTTS)?
+  {
+    wmqttclient.setInsecure() ;                           // No CA cert available, skip validation
+  }
   sprintf ( clientid, "%s-%04d",                          // Generate client ID
             NAME, (int) random ( 10000 ) % 10000 ) ;
   res = mqttclient.connect ( clientid,                    // Connect to broker
@@ -3006,6 +3032,7 @@ bool mqttreconnect()
                            ) ;
   if ( res )
   {
+    mqttcount = 0 ;                                        // Connected, reset failure counter
     sprintf ( subtopic, "%s/%s",                          // Add prefix to subtopic
               ini_block.mqttprefix.c_str(),
               MQTT_SUBTOPIC ) ;
@@ -3702,7 +3729,6 @@ void setup()
   WiFi.persistent ( false ) ;                            // Do not save SSID and password
   WiFi.disconnect() ;                                    // After restart router could still
   delay ( 100 ) ;                                        // keep old connection
-  listNetworks() ;                                       // Find WiFi networks
   readprefs ( false ) ;                                  // Read preferences
   tcpip_adapter_set_hostname ( TCPIP_ADAPTER_IF_STA,
                                NAME ) ;
@@ -3718,7 +3744,8 @@ void setup()
   if ( NetworkFound )                                    // OTA and MQTT only if Wifi network found
   {
     dbgprint ( "Network found. Starting mqtt and OTA" ) ;
-    mqtt_on = ( ini_block.mqttbroker.length() > 0 ) &&   // Use MQTT if broker specified
+    mqtt_on = MQTT_ENABLE &&                             // Compile-time kill switch
+              ( ini_block.mqttbroker.length() > 0 ) &&   // Use MQTT if broker specified
               ( ini_block.mqttbroker != "none" ) ;
     ArduinoOTA.setHostname ( NAME ) ;                    // Set the hostname
     ArduinoOTA.onStart ( otastart ) ;
@@ -3736,6 +3763,10 @@ void setup()
       }
       dbgprint ( "MQTT uses prefix %s", ini_block.mqttprefix.c_str() ) ;
       dbgprint ( "Init MQTT" ) ;
+      if ( ini_block.mqttport == 8883 )                  // TLS port (MQTTS)?
+      {
+        wmqttclient.setInsecure() ;                      // No CA cert available, skip validation
+      }
       mqttclient.setServer(ini_block.mqttbroker.c_str(), // Specify the broker
                            ini_block.mqttport ) ;        // And the port
       mqttclient.setCallback ( onMqttMessage ) ;         // Set callback on receive
@@ -3798,18 +3829,19 @@ void setup()
   xTaskCreatePinnedToCore (
     playtask,                                             // Task to play data in dataqueue.
     "Playtask",                                           // name of task.
-    1600,                                                 // Stack size of task
+    4096,                                                 // Stack size of task, dbgprint() needs more room
     NULL,                                                 // parameter of the task
     2,                                                    // priority of the task
     &xplaytask,                                           // Task handle to keep track of created task
     0 ) ;                                                 // Run on CPU 0
-  xTaskCreate (
+  xTaskCreatePinnedToCore (
     spftask,                                              // Task to handle special functions.
     "Spftask",                                            // name of task.
-    2048,                                                 // Stack size of task
+    8192,                                                 // Stack size of task, TLS (MQTT 8883) needs more
     NULL,                                                 // parameter of the task
     1,                                                    // priority of the task
-    &xspftask ) ;                                         // Task handle to keep track of created task
+    &xspftask,                                            // Task handle to keep track of created task
+    0 ) ;                                                 // Run on CPU 0, keep off mp3loop's core
 }
 
 
@@ -4491,6 +4523,8 @@ void mp3loop()
   String          nodeID ;                               // Next nodeID of track on SD
   uint32_t        timing ;                               // Startime and duration this function
   uint32_t        qspace ;                               // Free space in data queue
+  static uint32_t ratebytes = 0 ;                        // Bytes read since last rate report
+  static uint32_t ratetime = 0 ;                         // Start of current rate measurement
 
   // Try to keep the Queue to playtask filled up by adding as much bytes as possible
   if ( datamode & ( INIT | HEADER | DATA |               // Test op playing
@@ -4546,6 +4580,17 @@ void mp3loop()
           ini_block.newpreset++ ;                        // Go to next preset
         }
       }
+      if ( datamode == DATA )                            // Only measure while actually streaming
+      {
+        ratebytes += res ;                               // Count bytes received from stream
+        if ( ( millis() - ratetime ) >= 2000 )           // Report every 2 seconds
+        {
+          dbgprint ( "Stream data rate is %lu bytes/sec",
+                     ratebytes / ( ( millis() - ratetime ) / 1000 ) ) ;
+          ratebytes = 0 ;
+          ratetime = millis() ;
+        }
+      }
     }
     for ( int i = 0 ; i < res ; i++ )
     {
@@ -4556,6 +4601,11 @@ void mp3loop()
     {
       max_mp3loop_time = timing ;                        // Yes, set new maximum
       dbgprint ( "Duration mp3loop %d", timing ) ;       // and report it
+    }
+    else if ( timing > 100 )                             // Not a new max, but still a glitch?
+    {
+      dbgprint ( "Duration mp3loop %d, queue has %d chunks",  // Report every occurrence, not
+                 timing, uxQueueMessagesWaiting ( dataqueue ) ) ;  // just new records
     }
   }
   if ( datamode == STOPREQD )                            // STOP requested?
@@ -4800,7 +4850,10 @@ void handlebyte_ch ( uint8_t b )
       // Send data to playtask queue.  If the buffer cannot be placed within 200 ticks,
       // the queue is full, while the sender tries to send more.  The chunk will be dis-
       // carded it that case.
-      xQueueSend ( dataqueue, &outchunk, 200 ) ;       // Send to queue
+      if ( xQueueSend ( dataqueue, &outchunk, 200 ) != pdTRUE ) // Send to queue
+      {
+        dbgprint ( "Data queue full, chunk discarded!" ) ; // Report the glitch cause
+      }
       outqp = outchunk.buf ;                           // Item empty now
     }
     if ( metaint )                                     // No METADATA on Ogg streams or mp3 files
@@ -5540,6 +5593,7 @@ const char* analyzeCmd ( const char* par, const char* val )
   }
   else if ( argument == "getnetworks" )               // List all WiFi networks?
   {
+    listNetworks() ;                                  // Scan on demand (not done at boot anymore)
     sprintf ( reply, networks.c_str() ) ;             // Reply is SSIDs
   }
   else if ( argument.startsWith ( "clk_" ) )          // TOD parameter?
@@ -5716,17 +5770,33 @@ bool handle_tft_txt()
 //**************************************************************************************************
 void playtask ( void * parameter )
 {
+  uint32_t emptystart = 0 ;                                       // Time queue became empty
+  bool     emptyflag = false ;                                    // Queue was found empty while playing
   while ( true )
   {
     if ( xQueueReceive ( dataqueue, &inchunk, 5 ) )
     {
+      if ( emptyflag )                                            // Was queue empty just before?
+      {
+        uint32_t dur = millis() - emptystart ;                    // Yes, compute how long
+        if ( dur > 100 )
+        {
+          dbgprint ( "Buffer underrun, queue was empty for %lu msec", dur ) ;
+        }
+        emptyflag = false ;
+      }
       /* while ( !vs1053player->data_request() )                       // If FIFO is full..
       {
         vTaskDelay ( 1 ) ;                                          // Yes, take a break
       }*/
+      uint32_t waitstart = millis() ;                               // Measure DREQ wait time
       while (!digitalRead(VS1053_DREQ)) {
           vTaskDelay ( 1 ) ;
-      }      
+      }
+      if ( ( millis() - waitstart ) > 50 )                          // Excessive wait for DREQ?
+      {
+        dbgprint ( "DREQ wait took %lu msec", millis() - waitstart ) ;
+      }
       switch ( inchunk.datatyp )                                    // What kind of chunk?
       {
         case QDATA:
@@ -5739,29 +5809,41 @@ void playtask ( void * parameter )
           totalcount += sizeof(inchunk.buf) ;                       // Count the bytes
           break ;
         case QSTARTSONG:
-          playingstat = 1 ;                                         // Status for MQTT
-          mqttpub.trigger ( MQTT_PLAYING ) ;                        // Request publishing to MQTT
-          digitalWrite ( ini_block.vs_shutdownx_pin, LOW ) ;
-          //claimSPI ( "startsong" ) ;                                // Claim SPI bus
-          //vs1053player->startSong() ;                               // START, start player
-          player.startSong();
-          //releaseSPI() ;                                            // Release SPI bus
+          {
+            uint32_t t0 = millis() ;                                // Measure startSong() time
+            playingstat = 1 ;                                         // Status for MQTT
+            mqttpub.trigger ( MQTT_PLAYING ) ;                        // Request publishing to MQTT
+            digitalWrite ( ini_block.vs_shutdownx_pin, LOW ) ;
+            //claimSPI ( "startsong" ) ;                                // Claim SPI bus
+            //vs1053player->startSong() ;                               // START, start player
+            player.startSong();
+            //releaseSPI() ;                                            // Release SPI bus
+            dbgprint ( "QSTARTSONG handling took %lu msec", millis() - t0 ) ;
+          }
           break ;
         case QSTOPSONG:
-          playingstat = 0 ;                                         // Status for MQTT
-          mqttpub.trigger ( MQTT_PLAYING ) ;                        // Request publishing to MQTT
-          digitalWrite ( ini_block.vs_shutdownx_pin, HIGH ) ;
-          //claimSPI ( "stopsong" ) ;                                 // Claim SPI bus
-          player.setVolume(0);
-          player.stopSong();
-          //vs1053player->setVolume ( 0 ) ;                           // Mute
-          //vs1053player->stopSong() ;                                // STOP, stop player
-          //releaseSPI() ;                                            // Release SPI bus
-          vTaskDelay ( 500 / portTICK_PERIOD_MS ) ;                 // Pause for a short time
+          {
+            uint32_t t0 = millis() ;                                // Measure stopSong() time
+            playingstat = 0 ;                                         // Status for MQTT
+            mqttpub.trigger ( MQTT_PLAYING ) ;                        // Request publishing to MQTT
+            digitalWrite ( ini_block.vs_shutdownx_pin, HIGH ) ;
+            //claimSPI ( "stopsong" ) ;                                 // Claim SPI bus
+            player.setVolume(0);
+            player.stopSong();
+            //vs1053player->setVolume ( 0 ) ;                           // Mute
+            //vs1053player->stopSong() ;                                // STOP, stop player
+            //releaseSPI() ;                                            // Release SPI bus
+            dbgprint ( "QSTOPSONG handling took %lu msec", millis() - t0 ) ;
+          }
           break ;
         default:
           break ;
       }
+    }
+    else if ( playingstat && !emptyflag )                           // Nothing to play while playing?
+    {
+      emptyflag = true ;                                            // Mark start of underrun
+      emptystart = millis() ;
     }
     //esp_task_wdt_reset() ;                                        // Protect against idle cpu
   }
@@ -5845,12 +5927,19 @@ void handle_spec()
 //**************************************************************************************************
 void spftask ( void * parameter )
 {
+  uint16_t rssicount = 0 ;                                         // Counter for periodic RSSI log
   while ( true )
   {
     handle_spec() ;                                                 // Maybe some special funcs?
     vTaskDelay ( 100 / portTICK_PERIOD_MS ) ;                       // Pause for a short time
     adcval = ( 15 * adcval +                                        // Read ADC and do some filtering
                adc1_get_raw ( ADC1_CHANNEL_0 ) ) / 16 ;
+    if ( NetworkFound && ( ++rssicount >= 50 ) )                   // Every ~5 seconds
+    {
+      rssicount = 0 ;
+      dbgprint ( "WiFi RSSI is %d dBm, free heap is %u",           // Correlate signal/memory with glitches
+                 WiFi.RSSI(), ESP.getFreeHeap() ) ;
+    }
   }
   //vTaskDelete ( NULL ) ;                                          // Will never arrive here
 }

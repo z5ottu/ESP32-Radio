@@ -1,0 +1,30 @@
+D: audio/mpeg seen.
+D: Headerline: Cache-Control: no-cache, no-store
+D: Headerline: Expires: Mon, 26 Jul 1997 05:00:00 GMT
+D: Headerline: Pragma: no-cache
+D: Headerline: Access-Control-Allow-Origin: *
+D: Headerline: Access-Control-Allow-Headers: *
+D: Headerline: Access-Control-Allow-Credentials: *
+D: Headerline: Strict-Transport-Security: max-age=0;
+D: Headerline: X-Robots-Tag: none
+D: Headerline: X-Powered-By: MSCP Pro (https://mscp.pro)
+D: Headerline: icy-br:192
+D: Headerline: ice-audio-info: bitrate=192
+D: Headerline: icy-description:Spirit FM 92.9
+D: Headerline: icy-name:Spirit FM
+D: Headerline: icy-pub:1
+D: Headerline: icy-metaint:16000
+D: Switch to DATA, bitrate is 192, metaint is 16000
+D: Duration mp3loop 75
+D: Publish to topic z5ottu_radio/ip : 192.168.1.86
+D: Publish to topic z5ottu_radio/icy/name : Spirit FM
+D: Publish to topic z5ottu_radio/preset : 4
+D: Publish to topic z5ottu_radio/playing : 0
+D: Duration mp3loop 2216
+D: Publish to topic z5ottu_radio/playing : 1
+D: Metadata block 16 bytes
+D: Streamtitle found, 15 bytes
+D: StreamTitle='';
+D: Publish to topic z5ottu_radio/icy/streamtitle :
+D: Publish to topic z5ottu_radio/volume : 80
+

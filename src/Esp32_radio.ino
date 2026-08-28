@@ -192,8 +192,15 @@
 // 
 #include <VS1053.h>
 
-// Number of entries in the queue
-#define QSIZ 400
+// Number of entries in the queue.  Each entry holds 32 bytes of audio, so this is the
+// prebuffer depth: QSIZ * 32 bytes.  Icecast paces a stream at exactly its nominal bitrate,
+// so once the queue runs dry there is no spare bandwidth left to refill it.  It must therefore
+// be deep enough to (a) swallow the initial burst the server sends on connect and (b) ride out
+// the ~2 sec that stopSong() blocks the playtask on a station switch.
+// 1000 * 32 = 32 kB = 1.33 sec at 192 kbps (costs 1000 * 36 = 36 kB of heap).
+// Do not raise this much further: MQTT runs over TLS (port 8883) here and the mbedTLS handshake
+// wants ~45 kB of heap on top of everything else.
+#define QSIZ 1000
 // Debug buffer size
 #define DEBUG_BUFFER_SIZE 150
 #define NVSBUFSIZE 150
@@ -435,6 +442,15 @@ String            SD_currentnode = "" ;                  // Node ID of song play
 uint16_t          adcval ;                               // ADC value (battery voltage)
 uint32_t          clength ;                              // Content length found in http header
 uint32_t          max_mp3loop_time = 0 ;                 // To check max handling time in mp3loop (msec)
+// Playtask health counters.  The playtask must never call dbgprint() itself: a 55 byte line at
+// 115200 baud blocks it for ~5 msec, exactly when the audio feed can least afford it, which turns
+// a single glitch into a self-sustaining series of them.  Count here, report from mp3loop().
+volatile uint32_t underrun_count = 0 ;                   // Number of buffer underruns seen
+volatile uint32_t underrun_msec = 0 ;                    // Total time the queue was empty (msec)
+volatile uint32_t dreqwait_max = 0 ;                     // Longest wait for DREQ (msec)
+volatile uint32_t spf_loops = 0 ;                        // Spftask iterations, 0 in a report means
+                                                         // the spftask is stuck (it should do ~20/2 sec)
+int8_t            curvol_set = -1 ;                      // Volume last written to SCI_VOL, -1 = unknown
 int16_t           scanios ;                              // TEST*TEST*TEST
 int16_t           scaniocount ;                          // TEST*TEST*TEST
 uint16_t          bltimer = 0 ;                          // Backlight time-out counter
@@ -1991,7 +2007,8 @@ void IRAM_ATTR isr_enc_switch()
   {
     return ;
   }
-  dbgprint ( "newstate sw: %d ", digitalRead ( ini_block.enc_sw_pin ) ) ;
+  // No dbgprint() here!  This is an IRAM ISR: Serial.printf() is not interrupt safe, it blocks
+  // for milliseconds and it shares one static buffer with the tasks.  chk_enc() logs the click.
   if ( newstate != sw_state )                              // State changed?
   {
     sw_state = newstate ;                                  // Yes, set current (new) state
@@ -2471,6 +2488,11 @@ bool connectwifi()
   }
   else
   {
+    // Arduino-ESP32 defaults to WIFI_PS_MIN_MODEM power save: the radio only wakes on the
+    // beacon, so packets that arrive in between wait at the AP.  Bulk transfers still burst
+    // fine, but a stream paced at exactly its bitrate arrives in ~100..200 msec lumps, which
+    // is precisely the length of the underruns seen in the log.  Turn it off.
+    WiFi.setSleep ( false ) ;                           // No modem sleep, we need steady RX
     ipaddress = WiFi.localIP().toString() ;             // Form IP address
     pfs2 = dbgprint ( "Connected to %s", WiFi.SSID().c_str() ) ;
     tftlog ( pfs2 ) ;
@@ -4534,8 +4556,11 @@ void mp3loop()
   {
     timing = millis() ;                                  // Start time this function
     maxchunk = sizeof(tmpbuff) ;                         // Reduce byte count for this mp3loop()
+    // Free space is the number of free slots times the PAYLOAD size of a slot.  Using
+    // sizeof(qdata_struct) here (36 bytes: 4 byte datatyp + 32 byte buf) overestimates the
+    // room by 12.5%, so we read more than fits and handlebyte_ch() has to throw audio away.
     qspace = uxQueueSpacesAvailable( dataqueue ) *       // Compute free space in data queue
-             sizeof(qdata_struct) ;
+             sizeof(outchunk.buf) ;
     if ( localfile )                                     // Playing file from SD card?
     {
       av = mp3filelength ;                               // Bytes left in file
@@ -4580,16 +4605,26 @@ void mp3loop()
           ini_block.newpreset++ ;                        // Go to next preset
         }
       }
-      if ( datamode == DATA )                            // Only measure while actually streaming
+      ratebytes += res ;                                 // Count bytes received from stream
+      // Report unconditionally, not only while datamode == DATA.  A stall freezes datamode at
+      // whatever it happened to be, and then a DATA-only report goes silent exactly when we most
+      // need to see what is going on.
+      if ( ( millis() - ratetime ) >= 2000 )             // Report every 2 seconds
       {
-        ratebytes += res ;                               // Count bytes received from stream
-        if ( ( millis() - ratetime ) >= 2000 )           // Report every 2 seconds
-        {
-          dbgprint ( "Stream data rate is %lu bytes/sec",
-                     ratebytes / ( ( millis() - ratetime ) / 1000 ) ) ;
-          ratebytes = 0 ;
-          ratetime = millis() ;
-        }
+        uint32_t elapsed = millis() - ratetime ;         // Measurement interval in msec
+        // Report the playtask and spftask health here, not from those tasks themselves.
+        dbgprint ( "Stream rate %lu B/s, queue %d/%d, %lu underruns (%lu msec), "
+                   "DREQ max %lu msec, heap %lu, mode %d, spf %lu",
+                   ratebytes * 1000 / elapsed,           // Do not truncate elapsed to whole seconds
+                   uxQueueMessagesWaiting ( dataqueue ), QSIZ,
+                   underrun_count, underrun_msec, dreqwait_max,
+                   (uint32_t)ESP.getFreeHeap(), datamode, spf_loops ) ;
+        underrun_count = 0 ;                             // Restart the accounting
+        underrun_msec = 0 ;
+        dreqwait_max = 0 ;
+        spf_loops = 0 ;
+        ratebytes = 0 ;
+        ratetime = millis() ;
       }
     }
     for ( int i = 0 ; i < res ; i++ )
@@ -4624,6 +4659,10 @@ void mp3loop()
     chunked = false ;                                    // Not longer chunked
     datacount = 0 ;                                      // Reset datacount
     outqp = outchunk.buf ;                               // and pointer
+    // Drop whatever is still queued for the old station.  Without this the QSTOPSONG below
+    // sits behind up to QSIZ stale chunks, so the ~2 sec stopSong() only runs once the new
+    // station is already streaming -- which used to fill the queue and force chunk discards.
+    xQueueReset ( dataqueue ) ;                          // Discard audio of the old station
     queuefunc ( QSTOPSONG ) ;                            // Queue a request to stop the song
     metaint = 0 ;                                        // No metaint known now
     datamode = STOPPED ;                                 // Yes, state becomes STOPPED
@@ -4847,12 +4886,14 @@ void handlebyte_ch ( uint8_t b )
     *outqp++ = b ;
     if ( outqp == ( outchunk.buf + sizeof(outchunk.buf) ) ) // Buffer full?
     {
-      // Send data to playtask queue.  If the buffer cannot be placed within 200 ticks,
-      // the queue is full, while the sender tries to send more.  The chunk will be dis-
-      // carded it that case.
-      if ( xQueueSend ( dataqueue, &outchunk, 200 ) != pdTRUE ) // Send to queue
+      // Send data to playtask queue.  Discarding a chunk corrupts the mp3 bitstream and is
+      // always audible, so wait for room instead: mp3loop() already clamped the read to the
+      // free queue space, so this should not block at all.  Only a playtask that is stuck
+      // (stopSong() takes ~2 sec) can still fill the queue, and then waiting is the right
+      // thing to do -- TCP flow control lets the server hold the data for us.
+      if ( xQueueSend ( dataqueue, &outchunk, 3000 / portTICK_PERIOD_MS ) != pdTRUE )
       {
-        dbgprint ( "Data queue full, chunk discarded!" ) ; // Report the glitch cause
+        dbgprint ( "Data queue full for 3 sec, chunk discarded!" ) ; // Report the glitch cause
       }
       outqp = outchunk.buf ;                           // Item empty now
     }
@@ -5779,9 +5820,10 @@ void playtask ( void * parameter )
       if ( emptyflag )                                            // Was queue empty just before?
       {
         uint32_t dur = millis() - emptystart ;                    // Yes, compute how long
-        if ( dur > 100 )
+        if ( dur > 100 )                                          // The VS1053 FIFO covers ~85 msec
         {
-          dbgprint ( "Buffer underrun, queue was empty for %lu msec", dur ) ;
+          underrun_count++ ;                                      // Count it, mp3loop() reports it
+          underrun_msec += dur ;
         }
         emptyflag = false ;
       }
@@ -5793,19 +5835,22 @@ void playtask ( void * parameter )
       while (!digitalRead(VS1053_DREQ)) {
           vTaskDelay ( 1 ) ;
       }
-      if ( ( millis() - waitstart ) > 50 )                          // Excessive wait for DREQ?
+      uint32_t dreqwait = millis() - waitstart ;
+      if ( dreqwait > dreqwait_max )                                // New longest wait for DREQ?
       {
-        dbgprint ( "DREQ wait took %lu msec", millis() - waitstart ) ;
+        dreqwait_max = dreqwait ;                                   // Keep it, mp3loop() reports it
       }
       switch ( inchunk.datatyp )                                    // What kind of chunk?
       {
         case QDATA:
-          //claimSPI ( "chunk" ) ;                                    // Claim SPI bus
-          /*vs1053player->playChunk ( inchunk.buf,                    // DATA, send to player
-                                    sizeof(inchunk.buf) ) ;
-          */
-          player.playChunk(inchunk.buf, sizeof(inchunk.buf) );
-          //releaseSPI() ;                                            // Release SPI bus
+          // The claim is what makes the VS1053 shareable.  Without it the playtask (prio 2) grabs
+          // every DREQ-high window and the spftask (prio 1) can never get one, so its setVolume()
+          // never completes: no MQTT, no RSSI log, and core 0 saturated until the task watchdog
+          // reboots us.  Holding the semaphore lets the spftask stop the feed for a moment, the
+          // FIFO drain, DREQ rise, and its register write get through.
+          claimSPI ( "chunk" ) ;                                    // Claim SPI bus
+          player.playChunk(inchunk.buf, sizeof(inchunk.buf) );      // DATA, send to player
+          releaseSPI() ;                                            // Release SPI bus
           totalcount += sizeof(inchunk.buf) ;                       // Count the bytes
           break ;
         case QSTARTSONG:
@@ -5814,10 +5859,9 @@ void playtask ( void * parameter )
             playingstat = 1 ;                                         // Status for MQTT
             mqttpub.trigger ( MQTT_PLAYING ) ;                        // Request publishing to MQTT
             digitalWrite ( ini_block.vs_shutdownx_pin, LOW ) ;
-            //claimSPI ( "startsong" ) ;                                // Claim SPI bus
-            //vs1053player->startSong() ;                               // START, start player
-            player.startSong();
-            //releaseSPI() ;                                            // Release SPI bus
+            claimSPI ( "startsong" ) ;                                // Claim SPI bus
+            player.startSong();                                       // START, start player
+            releaseSPI() ;                                            // Release SPI bus
             dbgprint ( "QSTARTSONG handling took %lu msec", millis() - t0 ) ;
           }
           break ;
@@ -5827,12 +5871,11 @@ void playtask ( void * parameter )
             playingstat = 0 ;                                         // Status for MQTT
             mqttpub.trigger ( MQTT_PLAYING ) ;                        // Request publishing to MQTT
             digitalWrite ( ini_block.vs_shutdownx_pin, HIGH ) ;
-            //claimSPI ( "stopsong" ) ;                                 // Claim SPI bus
-            player.setVolume(0);
-            player.stopSong();
-            //vs1053player->setVolume ( 0 ) ;                           // Mute
-            //vs1053player->stopSong() ;                                // STOP, stop player
-            //releaseSPI() ;                                            // Release SPI bus
+            claimSPI ( "stopsong" ) ;                                 // Claim SPI bus
+            player.setVolume(0);                                      // Mute
+            player.stopSong();                                        // STOP, stop player
+            releaseSPI() ;                                            // Release SPI bus
+            curvol_set = -1 ;                                         // Volume is 0 now, force rewrite
             dbgprint ( "QSTOPSONG handling took %lu msec", millis() - t0 ) ;
           }
           break ;
@@ -5877,21 +5920,19 @@ void handle_spec()
     gettime() ;                                               // Yes, get the current time
   }
   claimSPI ( "hspec" ) ;                                      // Claim SPI bus
-  if ( muteflag )                                             // Mute or not?
+  // Write SCI_VOL only when it actually changes.  This used to run unconditionally every 100 msec,
+  // and every write has to wait for a DREQ-high window -- 10 pointless fights per second with the
+  // playtask over the VS1053.
+  int8_t wantvol = muteflag ? 0 : ini_block.reqvol ;          // Volume we should be at
+  if ( wantvol != curvol_set )                                // Different from what the chip has?
   {
-    //vs1053player->setVolume ( 0 ) ;                           // Mute
-    player.setVolume(0);
-  }
-  else
-  {
-    //vs1053player->setVolume ( ini_block.reqvol ) ;            // Unmute
-    player.setVolume(ini_block.reqvol);
+    player.setVolume ( wantvol ) ;                            // Yes, set it (0 = mute)
+    curvol_set = wantvol ;                                    // Remember what we wrote
   }
   if ( reqtone )                                              // Request to change tone?
   {
     reqtone = false ;
-    // vs1053player->setTone ( ini_block.rtone ) ;               // Set SCI_BASS to requested value
-    player.setTone(ini_block.rtone);
+    player.setTone(ini_block.rtone);                          // Set SCI_BASS to requested value
   }
   if ( time_req )                                             // Time to refresh timetxt?
   {
@@ -5931,6 +5972,7 @@ void spftask ( void * parameter )
   while ( true )
   {
     handle_spec() ;                                                 // Maybe some special funcs?
+    spf_loops++ ;                                                   // Proof of life for the report
     vTaskDelay ( 100 / portTICK_PERIOD_MS ) ;                       // Pause for a short time
     adcval = ( 15 * adcval +                                        // Read ADC and do some filtering
                adc1_get_raw ( ADC1_CHANNEL_0 ) ) / 16 ;
